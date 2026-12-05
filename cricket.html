@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Body Cricket</title>
+<style>
+:root{--bg:#0b1f14;--ink:#f4fff7;--acc:#ffd43b;--mute:#a7c4b2}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;overflow:hidden}
+button{font:inherit;font-weight:700;border:0;border-radius:14px;padding:14px 22px;min-height:52px;cursor:pointer;background:var(--acc);color:#1a1300}
+button.ghost{background:#1f3a2a;color:var(--ink)}
+input{font:inherit;font-size:30px;font-weight:800;letter-spacing:.3em;text-transform:uppercase;text-align:center;width:7ch;padding:10px;border-radius:12px;border:2px solid #2f5a40;background:#10291b;color:var(--ink)}
+.screen{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;overflow:auto}
+.screen.on{display:flex}
+h1{font-size:clamp(34px,7vw,64px);margin:0;line-height:1.05}
+.sub{color:var(--mute);max-width:34em;margin:0}
+.row{display:flex;gap:12px;flex-wrap:wrap;justify-content:center}
+.col{display:flex;flex-direction:column;gap:12px;width:min(100%,360px)}
+#code{font-size:clamp(48px,9vw,110px);font-weight:900;letter-spacing:.15em;color:var(--acc);line-height:1}
+#qr{background:#fff;padding:10px;border-radius:12px;min-height:40px}
+#joinurl{font-size:13px;color:var(--mute);word-break:break-all}
+#g{position:fixed;inset:0;width:100%;height:100%;display:none;touch-action:none}
+#hud{position:fixed;top:0;left:0;right:0;display:none;justify-content:space-between;align-items:flex-start;gap:8px;padding:10px 14px;font-weight:800;font-size:clamp(16px,2.6vw,30px);pointer-events:none;text-shadow:0 2px 6px #000}
+#hud small{display:block;font-size:.6em;font-weight:700;opacity:.85}
+#msg{position:fixed;left:0;right:0;bottom:14%;text-align:center;font-weight:800;font-size:clamp(18px,3.4vw,40px);pointer-events:none;text-shadow:0 2px 10px #000;padding:0 16px}
+#cam{width:min(80vw,320px);border-radius:16px;background:#000}
+#cam.mirror{transform:scaleX(-1)}
+#pstatus,#body{font-weight:700}
+#fs{position:fixed;right:14px;bottom:14px;display:none;padding:8px 14px;min-height:44px;opacity:.7}
+</style></head><body>
+
+<section class="screen on" id="home">
+  <h1>Body Cricket</h1>
+  <p class="sub">Bat aap ke haath hain. Bowler ball karega, aap asli shot ki tarah haath ghuma kar maarein.</p>
+  <div class="col">
+    <button id="bSolo">Sirf mobile (ek hi phone)</button>
+    <button id="bTV" class="ghost">TV / Laptop screen</button>
+    <button id="bPhone" class="ghost">Phone camera (TV ke saath)</button>
+  </div>
+  <p class="sub" id="homeTip">Sirf mobile: phone ko kisi cheez ke saath khara karein, front camera aap ki taraf, aur 2–3 qadam peeche khare ho jayen.</p>
+</section>
+
+<section class="screen" id="tvwait">
+  <p class="sub">Phone se QR scan karein, ya phone par ye code likhein</p>
+  <div id="code">----</div>
+  <div id="qr"></div>
+  <div id="joinurl"></div>
+  <p class="sub" id="tvstatus">Connect ho raha hai...</p>
+</section>
+
+<section class="screen" id="phone">
+  <h1 style="font-size:34px">Phone camera</h1>
+  <div class="row" id="joinrow">
+    <input id="pcode" maxlength="4" placeholder="CODE" autocomplete="off">
+    <button id="connect">Connect</button>
+  </div>
+  <video id="cam" class="mirror" playsinline muted></video>
+  <div id="pstatus">TV par dikhne wala 4 letter code likhein</div>
+  <div id="body"></div>
+  <button id="flip" class="ghost">Camera badlein (front/back)</button>
+  <p class="sub">Phone ko TV ke neeche khara kar dein, camera kamre ki taraf. Sar se ghutnon tak nazar aana chahiye.</p>
+</section>
+
+<canvas id="g"></canvas>
+<div id="hud"><span id="hL"></span><span id="hR" style="text-align:right"></span></div>
+<div id="msg"></div>
+<button id="fs" class="ghost">Full screen</button>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script type="module">
+const $=s=>document.querySelector(s);
+const show=id=>document.querySelectorAll('.screen').forEach(e=>e.classList.toggle('on',e.id===id));
+const PREFIX='bodycricket-sulli009-';
+const TV='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL='https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+// 0 nose,1 lSh,2 rSh,3 lEl,4 rEl,5 lWr,6 rWr,7 lHip,8 rHip,9 lKn,10 rKn,11 lAn,12 rAn
+const KP=[0,11,12,13,14,15,16,23,24,25,26,27,28];
+const BONES=[[1,2],[1,3],[3,5],[2,4],[4,6],[1,7],[2,8],[7,8],[7,9],[9,11],[8,10],[10,12]];
+
+/* ---------- audio ---------- */
+let ac=null;
+function unlockAudio(){try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();ac.resume()}catch(e){}}
+function beep(f,d=0.09,type='square',vol=.15){if(!ac)return;try{const o=ac.createOscillator(),g=ac.createGain();o.type=type;o.frequency.value=f;g.gain.setValueAtTime(vol,ac.currentTime);g.gain.exponentialRampToValueAtTime(.001,ac.currentTime+d);o.connect(g).connect(ac.destination);o.start();o.stop(ac.currentTime+d)}catch(e){}}
+function crowd(){if(!ac)return;try{const n=ac.sampleRate*1.2,b=ac.createBuffer(1,n,ac.sampleRate),d=b.getChannelData(0);for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*Math.sin(Math.PI*i/n)*.25;const s=ac.createBufferSource();s.buffer=b;const f=ac.createBiquadFilter();f.type='bandpass';f.frequency.value=900;s.connect(f).connect(ac.destination);s.start()}catch(e){}}
+
+/* ---------- camera + pose ---------- */
+let stream=null,facing='user',poseStarted=false;
+async function openCam(video){
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:640},height:{ideal:480}},audio:false});
+  video.srcObject=stream;video.classList.toggle('mirror',facing==='user');await video.play();
+}
+async function startPose(video,onPose,setStatus){
+  if(poseStarted)return;poseStarted=true;
+  setStatus('AI model load ho raha hai...');
+  const v=await import(TV);
+  const files=await v.FilesetResolver.forVisionTasks(TV+'/wasm');
+  const opts=d=>({baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:'VIDEO',numPoses:1});
+  let lm;
+  try{lm=await v.PoseLandmarker.createFromOptions(files,opts('GPU'))}catch(e){lm=await v.PoseLandmarker.createFromOptions(files,opts('CPU'))}
+  setStatus('Ready');
+  let last=-1;
+  const loop=()=>{
+    requestAnimationFrame(loop);
+    if(video.readyState<2||video.currentTime===last)return;
+    last=video.currentTime;
+    const r=lm.detectForVideo(video,performance.now());
+    const p=r.landmarks&&r.landmarks[0];
+    if(p)onPose({p:KP.map(i=>[+p[i].x.toFixed(3),+p[i].y.toFixed(3),+(p[i].visibility??1).toFixed(2)]),a:video.videoWidth/video.videoHeight});
+    else onPose(null);
+  };
+  loop();
+}
+async function wake(){try{await navigator.wakeLock.request('screen')}catch(e){}}
+
+/* ---------- pose intake + swing detection ---------- */
+let pose=null,smooth=null,lastPoseAt=0,prev=null,swingAt=0,swingDir=0;
+const SWING=4.2; // shoulder-widths per second
+function feed(d){
+  if(!d||!d.p){pose=null;return}
+  const now=performance.now();pose=d.p;lastPoseAt=now;
+  if(!smooth||smooth.length!==pose.length)smooth=pose.map(q=>q.slice());
+  const sw=Math.max(0.05,Math.hypot(pose[1][0]-pose[2][0],pose[1][1]-pose[2][1]));
+  if(prev&&now-prev.t<200){
+    const dt=(now-prev.t)/1000;let best=0,dir=0;
+    for(const w of[5,6]){
+      if(pose[w][2]<.4||prev.p[w][2]<.4)continue;
+      const dx=pose[w][0]-prev.p[w][0],dy=pose[w][1]-prev.p[w][1],sp=Math.hypot(dx,dy)/sw/dt;
+      if(sp>best){best=sp;dir=-dx}
+    }
+    if(best>SWING&&now-swingAt>500){swingAt=now;swingDir=Math.sign(dir)||1;onSwing(now)}
+  }
+  prev={t:now,p:pose.map(q=>q.slice())};
+}
+
+/* ---------- scene ---------- */
+const cv=$('#g'),ctx=cv.getContext('2d');
+let W=0,H=0,SC=1,HY=0,NY=0;
+function resize(){const d=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*d;cv.height=H*d;ctx.setTransform(d,0,0,d,0,0);SC=Math.min(W,H*1.1)*.62;HY=H*.34;NY=H*.95}
+addEventListener('resize',resize);
+// world: x lateral, z 0 (batsman) .. 1 (bowler), h height
+function P3(x,z,h=0){const d=1+Math.max(-0.15,z)*5;return[W/2+x*SC/d,HY+(NY-HY)/d-h*SC/d,1/d]}
+function poly(pts,fill){ctx.fillStyle=fill;ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));ctx.closePath();ctx.fill()}
+function stumps(z){
+  for(const x of[-.05,0,.05]){const a=P3(x,z,0),b=P3(x,z,.28);ctx.strokeStyle='#f3e2b8';ctx.lineWidth=Math.max(2,9*a[2]);ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke()}
+}
+
+/* ---------- game ---------- */
+const G={state:'wait',runs:0,wk:0,balls:0,target:0,overs:2,maxW:3,log:[],ball:null,res:null,resAt:0,next:0,holdFrom:0,overAt:0,flight:null};
+const TOTAL=()=>G.overs*6;
+function newMatch(){G.runs=0;G.wk=0;G.balls=0;G.log=[];G.target=18+(Math.random()*13|0);G.state='ready';G.next=performance.now()+1800;G.flight=null}
+function bowl(now){
+  const el=G.balls/TOTAL(),stumpsLine=Math.random()<.55;
+  G.ball={t0:now+900,dur:1500-380*el+Math.random()*150,x0:(Math.random()-.5)*.08,
+    x1:stumpsLine?(Math.random()-.5)*.08:(Math.random()<.5?-1:1)*(.16+Math.random()*.08),
+    zb:.3+Math.random()*.12,onStumps:stumpsLine,swung:false};
+  G.state='bowl';
+}
+function ballPos(now){
+  const b=G.ball,t=(now-b.t0)/b.dur;if(t<0)return null;
+  const z=1-t*1.1,x=b.x0+(b.x1-b.x0)*Math.min(1,t);
+  const h=z>b.zb?.85*Math.pow((z-b.zb)/(1-b.zb),1.1):.32*(b.zb-z)/b.zb;
+  return{x,z,h:Math.max(0,h)};
+}
+function result(now,txt,runs,out,shot){
+  G.balls++;
+  if(out){G.wk++;G.log.push('W');beep(110,.4,'sawtooth')}
+  else{G.runs+=runs;G.log.push(String(runs));if(runs>=4){crowd();beep(700,.2,'triangle')}}
+  G.res=txt;G.resAt=now;G.state='result';G.flight=shot||null;G.ball=null;
+}
+function onSwing(now){
+  if(G.state!=='bowl'||!G.ball||G.ball.swung)return;
+  const bp=ballPos(now);if(!bp)return;
+  G.ball.swung=true;
+  if(bp.z>.3){G.ball.early=true;beep(200,.05);return}
+  const q=Math.max(0,1-Math.abs(bp.z-.06)/.16);
+  beep(900,.06,'square',.25);
+  let runs,txt,out=false;
+  if(q>.8){runs=6;txt='SIX!'}else if(q>.6){runs=4;txt='FOUR!'}else if(q>.42){runs=2;txt='2 runs'}else if(q>.25){runs=1;txt='1 run'}
+  else if(Math.random()<.4){out=true;runs=0;txt='CATCH OUT!'}else{runs=0;txt='Edge — dot ball'}
+  const lift=runs===6?1.4:runs===4?.15:runs?.4:.6;
+  result(now,txt,runs,out,{t0:now,x:bp.x,z:bp.z,h:bp.h,vx:swingDir*(.3+Math.random()*.9)*(runs>=4?1.6:1),vz:runs>=4?2.2:runs?1.2:.6,lift});
+}
+function missBall(now){
+  const b=G.ball;
+  if(b.onStumps)result(now,b.early?'Jaldi ghumaya — BOWLED!':'BOWLED!',0,true);
+  else result(now,b.early?'Jaldi ghumaya — dot ball':'Dot ball',0,false);
+}
+function handsUp(){const s=smooth;return s[5][2]>.4&&s[6][2]>.4&&s[5][1]<s[0][1]-.02&&s[6][1]<s[0][1]-.02}
+function setMsg(t){const m=$('#msg');if(m.textContent!==t)m.textContent=t}
+
+function frame(now){
+  requestAnimationFrame(frame);
+  if(cv.style.display!=='block')return;
+  const have=!!(pose&&smooth&&now-lastPoseAt<800);
+  if(have)for(let i=0;i<pose.length;i++)for(let k=0;k<3;k++)smooth[i][k]+=(pose[i][k]-smooth[i][k])*.6;
+
+  if(G.state==='wait'||G.state==='over'){
+    const ok=G.state==='wait'||now-G.overAt>2500;
+    if(have&&ok&&handsUp()){if(!G.holdFrom)G.holdFrom=now;if(now-G.holdFrom>800){G.holdFrom=0;newMatch();beep(520,.15)}}else G.holdFrom=0;
+    if(G.state==='wait')setMsg(have?'Dono haath sar se upar = match shuru':'Camera ke saamne khare hon');
+  }
+  if(G.state==='ready'){setMsg(have?'Bowler aa raha hai...':'Camera ke saamne aayen');if(now>=G.next&&(have||(!poseStarted&&!tvPeer)))bowl(now)}
+  if(G.state==='bowl'){
+    const bp=ballPos(now);
+    setMsg(bp?'':'Tayyar!');
+    if(bp&&bp.z<-.1)missBall(now);
+  }
+  if(G.state==='result'){
+    setMsg(G.res);
+    if(now-G.resAt>1900){
+      if(G.runs>=G.target){end(now,`JEET GAYE! ${G.runs}/${G.wk}`)}
+      else if(G.wk>=G.maxW||G.balls>=TOTAL()){end(now,`Haar gaye — ${G.target-G.runs} runs reh gaye`)}
+      else{G.state='ready';G.next=now+700}
+    }
+  }
+  if(G.state==='over')setMsg(G.endTxt+'  ·  dobara: dono haath upar');
+  hud();draw(now,have);
+}
+function end(now,t){G.state='over';G.overAt=now;G.endTxt=t;crowd()}
+function hud(){
+  if(G.state==='wait'){$('#hL').innerHTML='Body Cricket';$('#hR').innerHTML='';return}
+  const left=TOTAL()-G.balls,need=Math.max(0,G.target-G.runs);
+  $('#hL').innerHTML=`${G.runs}/${G.wk}<small>Target ${G.target} · ${need} chahiye</small>`;
+  $('#hR').innerHTML=`${left} balls<small>${G.log.slice(-6).join(' ')||'&nbsp;'}</small>`;
+}
+
+function draw(now,have){
+  // sky + stands
+  let g=ctx.createLinearGradient(0,0,0,HY);g.addColorStop(0,'#0e1b3d');g.addColorStop(1,'#2b4f8f');ctx.fillStyle=g;ctx.fillRect(0,0,W,HY);
+  ctx.fillStyle='#1a2540';ctx.fillRect(0,HY-H*.12,W,H*.12);
+  for(let i=0;i<W;i+=7){ctx.fillStyle=['#ff6b6b','#ffd43b','#74c0fc','#f8f9fa','#63e6be'][(i*7+((i/7)|0)*3)%5];ctx.globalAlpha=.55;ctx.fillRect(i,HY-H*.11+((i*13)%9),4,4);ctx.fillRect(i+3,HY-H*.06+((i*7)%7),4,4)}
+  ctx.globalAlpha=1;
+  for(const lx of[.15,.85]){ctx.fillStyle='#fff8d6';ctx.shadowColor='#fff';ctx.shadowBlur=30;ctx.fillRect(W*lx-14,H*.03,28,10);ctx.shadowBlur=0}
+  // field
+  g=ctx.createLinearGradient(0,HY,0,H);g.addColorStop(0,'#2f8f3f');g.addColorStop(1,'#1f6e2e');ctx.fillStyle=g;ctx.fillRect(0,HY,W,H-HY);
+  for(let k=0;k<12;k++){const a=P3(-4,k*.25),b=P3(4,k*.25+.125);if(k%2){ctx.fillStyle='rgba(255,255,255,.04)';ctx.fillRect(0,b[1],W,a[1]-b[1])}}
+  poly([P3(-.2,-.15),P3(.2,-.15),P3(.2,1.08),P3(-.2,1.08)],'#d8c48d');
+  ctx.strokeStyle='#fff';ctx.lineWidth=2;
+  for(const z of[.0,.96]){const a=P3(-.2,z+(z?-.06:.06)),b=P3(.2,z+(z?-.06:.06));ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke()}
+  stumps(1);
+  // bowler
+  if(G.state==='bowl'||G.state==='ready'){
+    const run=G.state==='bowl'?Math.min(1,Math.max(0,1-(G.ball.t0-now)/900)):0;
+    const bz=1.25-run*.22,b=P3(.06,bz,0),s=b[2]*SC;
+    ctx.fillStyle='#e9ecef';ctx.fillRect(b[0]-s*.05,b[1]-s*.42,s*.1,s*.24);
+    ctx.fillStyle='#1c7ed6';ctx.fillRect(b[0]-s*.045,b[1]-s*.2,s*.09,s*.2);
+    ctx.fillStyle='#f1c27d';ctx.beginPath();ctx.arc(b[0],b[1]-s*.48,s*.05,0,7);ctx.fill();
+    const ang=run*Math.PI*1.6;ctx.strokeStyle='#e9ecef';ctx.lineWidth=Math.max(2,s*.03);ctx.beginPath();ctx.moveTo(b[0],b[1]-s*.4);ctx.lineTo(b[0]+Math.sin(ang)*s*.16,b[1]-s*.4-Math.cos(ang)*s*.16);ctx.stroke();
+  }
+  // ball
+  let ballDraw=null;
+  if(G.state==='bowl'&&G.ball){const bp=ballPos(now);if(bp)ballDraw=bp}
+  if(G.flight){const f=G.flight,t=(now-f.t0)/1000;if(t<1.6){ballDraw={x:f.x+f.vx*t,z:f.z+f.vz*t,h:Math.max(0,f.h+f.lift*t*2.2-1.4*t*t)}}}
+  if(ballDraw&&ballDraw.z>.02){
+    const sh=P3(ballDraw.x,ballDraw.z,0),bb=P3(ballDraw.x,ballDraw.z,ballDraw.h),r=Math.max(3,.022*SC*bb[2]);
+    ctx.fillStyle='rgba(0,0,0,.25)';ctx.beginPath();ctx.ellipse(sh[0],sh[1],r,r*.4,0,0,7);ctx.fill();
+    ctx.fillStyle='#e03131';ctx.beginPath();ctx.arc(bb[0],bb[1],r,0,7);ctx.fill();
+    ctx.strokeStyle='#fff';ctx.lineWidth=1;ctx.beginPath();ctx.arc(bb[0],bb[1],r*.7,-.6,.9);ctx.stroke();
+  }
+  stumps(.0);
+  batsman(now,have);
+  if(ballDraw&&ballDraw.z<=.02){const bb=P3(ballDraw.x,ballDraw.z,ballDraw.h),r=Math.max(3,.022*SC*bb[2]);ctx.fillStyle='#e03131';ctx.beginPath();ctx.arc(bb[0],bb[1],r,0,7);ctx.fill()}
+  mini(have);
+  if(G.state==='result'&&/SIX|FOUR/.test(G.res)){const k=(now-G.resAt)/1900;ctx.save();ctx.globalAlpha=1-k;ctx.fillStyle=G.res==='SIX!'?'#ffd43b':'#74c0fc';ctx.font=`900 ${Math.min(W,H)*.2*(1+k*.3)}px system-ui`;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(G.res,W/2,H*.42);ctx.restore()}
+  if(G.holdFrom){const k=Math.min(1,(now-G.holdFrom)/800);ctx.strokeStyle='#51cf66';ctx.lineWidth=10;ctx.beginPath();ctx.arc(W/2,H/2,50,-Math.PI/2,-Math.PI/2+Math.PI*2*k);ctx.stroke()}
+}
+function batsman(now,have){
+  const base=P3(-.24,.01,0),s=base[2]*SC*.85;
+  const x=base[0],y=base[1];
+  ctx.fillStyle='#f8f9fa';ctx.fillRect(x-s*.07,y-s*.36,s*.05,s*.36);ctx.fillRect(x+s*.02,y-s*.36,s*.05,s*.36);
+  ctx.fillStyle='#f8f9fa';ctx.fillRect(x-s*.09,y-s*.7,s*.18,s*.36);
+  ctx.fillStyle='#1864ab';ctx.beginPath();ctx.arc(x,y-s*.77,s*.075,0,7);ctx.fill();
+  ctx.fillStyle='#868e96';ctx.fillRect(x-s*.075,y-s*.77,s*.15,s*.02);
+  // bat angle from player's forearms (mirrored)
+  let ang=Math.PI*.15;
+  if(have){
+    let vx=0,vy=0;for(const[w,e]of[[5,3],[6,4]]){if(smooth[w][2]>.3){vx+=-(smooth[w][0]-smooth[e][0]);vy+=smooth[w][1]-smooth[e][1]}}
+    if(vx||vy)ang=Math.atan2(vx,vy);
+  }
+  const hx=x+s*.1,hy=y-s*.52;
+  ctx.save();ctx.translate(hx,hy);ctx.rotate(-ang);
+  ctx.fillStyle='#f4d58d';ctx.fillRect(-s*.03,s*.08,s*.06,s*.34);ctx.fillStyle='#343a40';ctx.fillRect(-s*.012,0,s*.024,s*.1);
+  ctx.restore();
+  ctx.fillStyle='#f1c27d';ctx.beginPath();ctx.arc(hx,hy,s*.03,0,7);ctx.fill();
+}
+function mini(have){
+  const w=Math.min(110,W*.22),h=w*1.3,x=W-w-10,y=Math.min(H*.16,90);
+  ctx.fillStyle='rgba(0,0,0,.35)';ctx.fillRect(x,y,w,h);
+  if(!have)return;
+  ctx.strokeStyle='#8ce99a';ctx.lineWidth=3;ctx.lineCap='round';
+  const m=q=>[x+(1-q[0])*w,y+q[1]*h];
+  for(const[a,b]of BONES){if(smooth[a][2]<.3||smooth[b][2]<.3)continue;const A=m(smooth[a]),B=m(smooth[b]);ctx.beginPath();ctx.moveTo(A[0],A[1]);ctx.lineTo(B[0],B[1]);ctx.stroke()}
+  const n=m(smooth[0]);ctx.fillStyle='#8ce99a';ctx.beginPath();ctx.arc(n[0],n[1],6,0,7);ctx.fill();
+}
+function enterGame(){show('none');resize();cv.style.display='block';$('#hud').style.display='flex';$('#fs').style.display='block'}
+$('#fs').onclick=()=>{try{document.documentElement.requestFullscreen().catch(()=>{})}catch(e){}};
+cv.addEventListener('pointerdown',()=>{unlockAudio();if(G.state==='wait'&&!pose){newMatch();return}swingDir=Math.random()<.5?-1:1;onSwing(performance.now())});
+addEventListener('keydown',e=>{if(e.code==='Space'){if(G.state==='wait')newMatch();else{swingDir=1;onSwing(performance.now())}}});
+requestAnimationFrame(frame);
+
+/* ---------- TV mode ---------- */
+let tvPeer=null;
+function code4(){const A='ABCDEFGHJKLMNPQRSTUVWXYZ';let s='';for(let i=0;i<4;i++)s+=A[Math.random()*A.length|0];return s}
+function startTV(){
+  show('tvwait');
+  if(!window.Peer){$('#tvstatus').textContent='Internet check karein (PeerJS load nahi hua)';return}
+  if(tvPeer)tvPeer.destroy();
+  const c=code4();$('#code').textContent=c;
+  const url=location.origin+location.pathname+'?join='+c;
+  $('#qr').innerHTML='';try{new QRCode($('#qr'),{text:url,width:180,height:180})}catch(e){}
+  $('#joinurl').textContent=url;
+  tvPeer=new Peer(PREFIX+c);
+  tvPeer.on('open',()=>$('#tvstatus').textContent='Phone ka intezar...');
+  tvPeer.on('error',e=>{if(e.type==='unavailable-id')startTV();else $('#tvstatus').textContent='Error: '+e.type+' — page refresh karein'});
+  tvPeer.on('connection',conn=>{
+    conn.on('open',()=>{enterGame();beep(660,.15)});
+    conn.on('data',d=>feed(d));
+    conn.on('close',()=>{pose=null});
+  });
+}
+$('#bTV').onclick=()=>{unlockAudio();startTV()};
+
+/* ---------- Phone camera mode ---------- */
+const video=$('#cam');
+const pst=t=>$('#pstatus').textContent=t;
+function startPhone(code){show('phone');if(code)$('#pcode').value=code.toUpperCase().slice(0,4)}
+$('#bPhone').onclick=()=>startPhone();
+$('#flip').onclick=async()=>{facing=facing==='user'?'environment':'user';if(stream){try{await openCam(video)}catch(e){pst('Camera nahi khula')}}};
+$('#connect').onclick=async()=>{
+  const c=$('#pcode').value.trim().toUpperCase();
+  if(c.length!==4){pst('4 letter code likhein');return}
+  if(!window.Peer){pst('Internet check karein');return}
+  pst('Camera khol raha hun...');
+  try{await openCam(video)}catch(e){pst('Camera ki permission nahi mili');return}
+  wake();pst('TV se connect ho raha hai...');
+  const peer=new Peer();
+  peer.on('error',e=>pst(e.type==='peer-unavailable'?'Ye code nahi mila — TV wala code dobara dekhein':'Error: '+e.type));
+  peer.on('open',()=>{
+    const conn=peer.connect(PREFIX+c,{serialization:'json'});
+    conn.on('open',()=>{
+      pst('Connected! Ab phone TV ke neeche rakh dein');$('#joinrow').style.display='none';
+      let lastSend=0;
+      startPose(video,d=>{
+        $('#body').textContent=d?'Jism nazar aa raha hai ✓':'Jism nazar nahi aa raha';
+        const n=performance.now();if(conn.open&&n-lastSend>33){lastSend=n;conn.send(d||{p:null})}
+      },t=>pst(t==='Ready'?'Connected! Ab phone TV ke neeche rakh dein':t)).catch(()=>pst('AI model load nahi hua — internet check karein'));
+    });
+    conn.on('close',()=>pst('TV se disconnect ho gaya'));
+  });
+};
+
+/* ---------- Solo (sirf mobile / laptop) ---------- */
+$('#bSolo').onclick=async()=>{
+  unlockAudio();facing='user';
+  try{await openCam(video)}catch(e){$('#homeTip').textContent='Camera ki permission nahi mili. Browser settings mein camera allow karein.';return}
+  wake();enterGame();setMsg('AI model load ho raha hai...');
+  startPose(video,feed,t=>setMsg(t==='Ready'?'':t)).catch(()=>setMsg('AI model load nahi hua — internet check karein'));
+};
+
+const j=new URLSearchParams(location.search).get('join');
+if(j)startPhone(j);
+</script>
+</body></html>

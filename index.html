@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Body Punch</title>
+<style>
+:root{--bg:#0d1020;--ink:#f4f6ff;--acc:#ffcf33;--mute:#9aa3c7}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;overflow:hidden}
+button{font:inherit;font-weight:700;border:0;border-radius:14px;padding:14px 22px;min-height:52px;cursor:pointer;background:var(--acc);color:#1a1300}
+button.ghost{background:#252b4a;color:var(--ink)}
+input{font:inherit;font-size:30px;font-weight:800;letter-spacing:.3em;text-transform:uppercase;text-align:center;width:7ch;padding:10px;border-radius:12px;border:2px solid #3a4270;background:#141936;color:var(--ink)}
+.screen{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;overflow:auto}
+.screen.on{display:flex}
+h1{font-size:clamp(34px,6vw,64px);margin:0;line-height:1.05}
+.sub{color:var(--mute);max-width:34em;margin:0}
+.row{display:flex;gap:12px;flex-wrap:wrap;justify-content:center}
+#code{font-size:clamp(48px,9vw,110px);font-weight:900;letter-spacing:.15em;color:var(--acc);line-height:1}
+#qr{background:#fff;padding:10px;border-radius:12px;min-height:40px}
+#joinurl{font-size:13px;color:var(--mute);word-break:break-all}
+#g{position:fixed;inset:0;width:100%;height:100%;display:none}
+#hud{position:fixed;top:0;left:0;right:0;display:none;justify-content:space-between;padding:14px 22px;font-weight:800;font-size:clamp(20px,3vw,34px);pointer-events:none;text-shadow:0 2px 8px #000}
+#msg{position:fixed;left:0;right:0;bottom:7%;text-align:center;font-weight:800;font-size:clamp(20px,3.6vw,42px);pointer-events:none;text-shadow:0 2px 10px #000;padding:0 16px}
+#cam{width:min(80vw,340px);border-radius:16px;background:#000}
+#cam.mirror{transform:scaleX(-1)}
+#pstatus,#body{font-weight:700}
+#fs{position:fixed;right:14px;bottom:14px;display:none;padding:8px 14px;min-height:44px;opacity:.7}
+</style></head><body>
+
+<section class="screen on" id="home">
+  <h1>Body Punch</h1>
+  <p class="sub">Aap ka jism hi controller hai. TV par game chalti hai, phone ka camera aap ki movement pakarta hai.</p>
+  <div class="row">
+    <button id="bTV">TV / Laptop screen</button>
+    <button id="bPhone" class="ghost">Phone camera</button>
+    <button id="bSolo" class="ghost">Solo (ek hi device)</button>
+  </div>
+  <a href="cricket.html" style="color:var(--acc);font-weight:700;font-size:20px">Cricket khelein →</a>
+  <p class="sub">TV ke browser mein "TV" dabayein. Phone par yahi page khol kar "Phone camera" dabayein ya TV wala QR scan karein. Laptop par akele khelna ho to "Solo".</p>
+</section>
+
+<section class="screen" id="tvwait">
+  <p class="sub">Phone se QR scan karein, ya phone par ye code likhein</p>
+  <div id="code">----</div>
+  <div id="qr"></div>
+  <div id="joinurl"></div>
+  <p class="sub" id="tvstatus">Connect ho raha hai...</p>
+</section>
+
+<section class="screen" id="phone">
+  <h1 style="font-size:34px">Phone camera</h1>
+  <div class="row" id="joinrow">
+    <input id="pcode" maxlength="4" placeholder="CODE" autocomplete="off">
+    <button id="connect">Connect</button>
+  </div>
+  <video id="cam" class="mirror" playsinline muted></video>
+  <div id="pstatus">TV par dikhne wala 4 letter code likhein</div>
+  <div id="body"></div>
+  <button id="flip" class="ghost">Camera badlein (front/back)</button>
+  <p class="sub">Phone ko TV ke neeche khara kar dein, camera kamre ki taraf. Itna peeche khare hon ke sar se ghutnon tak nazar aayen. Screen on rahegi.</p>
+</section>
+
+<canvas id="g"></canvas>
+<div id="hud"><span id="hScore">0</span><span id="hCombo"></span><span id="hTime">60</span></div>
+<div id="msg"></div>
+<button id="fs" class="ghost">Full screen</button>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script type="module">
+const $=s=>document.querySelector(s);
+const show=id=>document.querySelectorAll('.screen').forEach(e=>e.classList.toggle('on',e.id===id));
+const PREFIX='bodypunch-sulli009-';
+const TV='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL='https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+// sent points: 0 nose,1 lSh,2 rSh,3 lEl,4 rEl,5 lWr,6 rWr,7 lHip,8 rHip,9 lKn,10 rKn,11 lAn,12 rAn
+const KP=[0,11,12,13,14,15,16,23,24,25,26,27,28];
+const BONES=[[1,2],[1,3],[3,5],[2,4],[4,6],[1,7],[2,8],[7,8],[7,9],[9,11],[8,10],[10,12]];
+
+/* ---------- audio ---------- */
+let ac=null;
+function unlockAudio(){try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();ac.resume()}catch(e){}}
+function beep(f,d=0.09,type='square'){if(!ac)return;try{const o=ac.createOscillator(),g=ac.createGain();o.type=type;o.frequency.value=f;g.gain.setValueAtTime(.15,ac.currentTime);g.gain.exponentialRampToValueAtTime(.001,ac.currentTime+d);o.connect(g).connect(ac.destination);o.start();o.stop(ac.currentTime+d)}catch(e){}}
+
+/* ---------- camera + pose ---------- */
+let stream=null,facing='user',poseStarted=false;
+async function openCam(video){
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:640},height:{ideal:480}},audio:false});
+  video.srcObject=stream;video.classList.toggle('mirror',facing==='user');await video.play();
+}
+async function startPose(video,onPose,setStatus){
+  if(poseStarted)return;poseStarted=true;
+  setStatus('AI model load ho raha hai...');
+  const v=await import(TV);
+  const files=await v.FilesetResolver.forVisionTasks(TV+'/wasm');
+  const opts=d=>({baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:'VIDEO',numPoses:1});
+  let lm;
+  try{lm=await v.PoseLandmarker.createFromOptions(files,opts('GPU'))}catch(e){lm=await v.PoseLandmarker.createFromOptions(files,opts('CPU'))}
+  setStatus('Ready');
+  let last=-1;
+  const loop=()=>{
+    requestAnimationFrame(loop);
+    if(video.readyState<2||video.currentTime===last)return;
+    last=video.currentTime;
+    const r=lm.detectForVideo(video,performance.now());
+    const p=r.landmarks&&r.landmarks[0];
+    if(p)onPose({p:KP.map(i=>[+p[i].x.toFixed(3),+p[i].y.toFixed(3),+(p[i].visibility??1).toFixed(2)]),a:video.videoWidth/video.videoHeight});
+    else onPose(null);
+  };
+  loop();
+}
+async function wake(){try{await navigator.wakeLock.request('screen')}catch(e){}}
+
+/* ---------- game ---------- */
+const cv=$('#g'),ctx=cv.getContext('2d');
+let W=0,H=0;
+function resize(){const d=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*d;cv.height=H*d;ctx.setTransform(d,0,0,d,0,0)}
+addEventListener('resize',resize);
+let pose=null,smooth=null,aspect=4/3,lastPoseAt=0;
+function feed(d){
+  if(!d||!d.p){pose=null;return}
+  pose=d.p;aspect=d.a||aspect;lastPoseAt=performance.now();
+  if(!smooth||smooth.length!==pose.length)smooth=pose.map(q=>q.slice());
+}
+const view=()=>{let vw=W,vh=W/aspect;if(vh>H){vh=H;vw=H*aspect}return{ox:(W-vw)/2,oy:(H-vh)/2,vw,vh}};
+const toScr=(q,v)=>[v.ox+(1-q[0])*v.vw,v.oy+q[1]*v.vh];
+function getBest(){try{return +localStorage.getItem('bp-best')||0}catch(e){return 0}}
+function setBest(n){try{localStorage.setItem('bp-best',n)}catch(e){}}
+const DUR=60000;
+const G={state:'wait',score:0,combo:0,best:getBest(),t0:0,targets:[],next:0,hold:0,holdFrom:0,overAt:0,fx:[]};
+
+function spawn(now){
+  const s=smooth,cx=(s[1][0]+s[2][0])/2,cy=(s[1][1]+s[2][1])/2;
+  const sw=Math.max(0.06,Math.hypot(s[1][0]-s[2][0],s[1][1]-s[2][1]));
+  let x,y,n=0;
+  do{x=cx+(Math.random()*4.4-2.2)*sw;y=cy+(Math.random()*2.6-1.9)*sw;n++}while(Math.abs(x-cx)<0.8*sw&&n<12);
+  x=Math.min(.95,Math.max(.05,x));y=Math.min(.92,Math.max(.06,y));
+  const el=Math.min(1,(now-G.t0)/DUR);
+  G.targets.push({x,y,born:now,life:2300-1000*el,bomb:el>0.15&&Math.random()<0.15,r:sw*0.42});
+  G.next=now+(1100-550*el)*(0.7+Math.random()*0.6);
+}
+function handPt(w,e,v){
+  if(smooth[w][2]<.3)return null;
+  const A=toScr(smooth[w],v),B=toScr(smooth[e],v);
+  return[A[0]+(A[0]-B[0])*0.3,A[1]+(A[1]-B[1])*0.3];
+}
+function handsUp(){
+  const s=smooth;
+  return s[5][2]>.4&&s[6][2]>.4&&s[5][1]<s[0][1]-0.02&&s[6][1]<s[0][1]-0.02;
+}
+function setMsg(t){const m=$('#msg');if(m.textContent!==t)m.textContent=t}
+
+function frame(now){
+  requestAnimationFrame(frame);
+  if(cv.style.display!=='block')return;
+  const have=!!(pose&&smooth&&now-lastPoseAt<800);
+  if(have)for(let i=0;i<pose.length;i++)for(let k=0;k<3;k++)smooth[i][k]+=(pose[i][k]-smooth[i][k])*0.55;
+  const v=view();
+  const hands=have?[handPt(5,3,v),handPt(6,4,v)].filter(Boolean):[];
+
+  // state machine
+  if(G.state==='wait'||G.state==='over'){
+    const ready=G.state==='wait'||now-G.overAt>2500;
+    if(have&&ready&&handsUp()){if(!G.holdFrom)G.holdFrom=now;if(now-G.holdFrom>800){G.state='count';G.t0=now+3000;G.holdFrom=0;beep(440,.15)}}
+    else G.holdFrom=0;
+    if(G.state==='wait')setMsg(have?'Dono haath sar se upar karein = Start':'Camera ke saamne khare hon');
+    if(G.state==='over')setMsg(`Score ${G.score}  ·  Best ${G.best}  —  dobara: dono haath upar`);
+  }
+  if(G.state==='count'){
+    setMsg('Tayyar ho jayen!');
+    if(now>=G.t0){G.state='play';G.score=0;G.combo=0;G.targets=[];G.next=now;beep(880,.2)}
+  }
+  if(G.state==='play'){
+    setMsg(have?'':'Camera ke saamne aayen!');
+    const left=DUR-(now-G.t0);
+    if(have&&now>=G.next)spawn(now);
+    G.targets=G.targets.filter(t=>{
+      const [x,y]=toScr([t.x,t.y],v),R=Math.max(34,t.r*v.vw);
+      for(const h of hands){
+        if(Math.hypot(h[0]-x,h[1]-y)<R+14){
+          if(t.bomb){G.score=Math.max(0,G.score-20);G.combo=0;G.fx.push({x,y,r:R,t:now,c:'#ff4d5e',txt:'-20'});beep(120,.25,'sawtooth')}
+          else{G.combo++;const p=10+Math.min(G.combo,10)*2;G.score+=p;G.fx.push({x,y,r:R,t:now,c:'#ffcf33',txt:'+'+p});beep(500+Math.min(G.combo,12)*60)}
+          return false;
+        }
+      }
+      if(now-t.born>t.life){if(!t.bomb)G.combo=0;return false}
+      return true;
+    });
+    if(left<=0){G.state='over';G.overAt=now;G.targets=[];if(G.score>G.best){G.best=G.score;setBest(G.score)}beep(330,.4,'triangle')}
+    $('#hTime').textContent=Math.max(0,Math.ceil(left/1000));
+  }
+  $('#hScore').textContent='Score '+G.score;
+  $('#hCombo').textContent=G.combo>1?'Combo x'+G.combo:'';
+  draw(now,v,have,hands);
+}
+
+function draw(now,v,have,hands){
+  const g=ctx.createRadialGradient(W/2,H*.6,0,W/2,H*.6,Math.max(W,H)*.8);
+  g.addColorStop(0,'#1d2552');g.addColorStop(1,'#080a16');ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle='rgba(255,255,255,.05)';ctx.lineWidth=2;
+  for(let i=1;i<9;i++){const y=H*.62+i*i*H*.005;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}
+  ctx.textAlign='center';ctx.textBaseline='middle';
+  for(const t of G.targets){
+    const [x,y]=toScr([t.x,t.y],v),R=Math.max(34,t.r*v.vw),k=Math.max(0,1-(now-t.born)/t.life),pop=Math.min(1,(now-t.born)/150);
+    ctx.save();ctx.translate(x,y);ctx.scale(pop,pop);
+    ctx.fillStyle=t.bomb?'#ff4d5e':'#ffcf33';ctx.shadowColor=ctx.fillStyle;ctx.shadowBlur=25;
+    ctx.beginPath();ctx.arc(0,0,R,0,7);ctx.fill();ctx.shadowBlur=0;
+    ctx.fillStyle='rgba(0,0,0,.22)';ctx.beginPath();ctx.arc(0,0,R*.55,0,7);ctx.fill();
+    ctx.strokeStyle='#fff';ctx.lineWidth=5;ctx.beginPath();ctx.arc(0,0,R+9,-Math.PI/2,-Math.PI/2+Math.PI*2*k);ctx.stroke();
+    if(t.bomb){ctx.lineWidth=7;ctx.beginPath();ctx.moveTo(-R*.3,-R*.3);ctx.lineTo(R*.3,R*.3);ctx.moveTo(R*.3,-R*.3);ctx.lineTo(-R*.3,R*.3);ctx.stroke()}
+    ctx.restore();
+  }
+  if(have){
+    const P=smooth.map(q=>toScr(q,v)),sw=Math.hypot(P[1][0]-P[2][0],P[1][1]-P[2][1]);
+    ctx.lineCap='round';ctx.strokeStyle='rgba(120,200,255,.85)';ctx.lineWidth=Math.max(6,sw*.12);
+    for(const [a,b] of BONES){if(smooth[a][2]<.3||smooth[b][2]<.3)continue;ctx.beginPath();ctx.moveTo(P[a][0],P[a][1]);ctx.lineTo(P[b][0],P[b][1]);ctx.stroke()}
+    ctx.fillStyle='rgba(120,200,255,.9)';ctx.beginPath();ctx.arc(P[0][0],P[0][1],Math.max(18,sw*.3),0,7);ctx.fill();
+    for(const h of hands){ctx.fillStyle='#ff6b3d';ctx.shadowColor='#ff6b3d';ctx.shadowBlur=22;ctx.beginPath();ctx.arc(h[0],h[1],Math.max(16,sw*.2),0,7);ctx.fill();ctx.shadowBlur=0}
+    if(G.holdFrom){const k=Math.min(1,(now-G.holdFrom)/800);ctx.strokeStyle='#35e08a';ctx.lineWidth=8;ctx.beginPath();ctx.arc(P[0][0],P[0][1],Math.max(30,sw*.45),-Math.PI/2,-Math.PI/2+Math.PI*2*k);ctx.stroke()}
+  }
+  G.fx=G.fx.filter(f=>now-f.t<600);
+  for(const f of G.fx){const k=(now-f.t)/600;ctx.globalAlpha=1-k;ctx.strokeStyle=f.c;ctx.lineWidth=6;ctx.beginPath();ctx.arc(f.x,f.y,f.r+k*60,0,7);ctx.stroke();ctx.fillStyle=f.c;ctx.font='800 34px system-ui';ctx.fillText(f.txt,f.x,f.y-f.r-k*50);ctx.globalAlpha=1}
+  if(G.state==='count'){const n=Math.ceil((G.t0-now)/1000);ctx.fillStyle='#fff';ctx.font=`900 ${Math.min(W,H)*.3}px system-ui`;ctx.fillText(n>0?n:'GO',W/2,H/2)}
+}
+function enterGame(){
+  show('none');resize();cv.style.display='block';$('#hud').style.display='flex';$('#fs').style.display='block';
+}
+$('#fs').onclick=()=>{try{document.documentElement.requestFullscreen().catch(()=>{})}catch(e){}};
+requestAnimationFrame(frame);
+
+/* ---------- TV mode ---------- */
+let tvPeer=null;
+function code4(){const A='ABCDEFGHJKLMNPQRSTUVWXYZ';let s='';for(let i=0;i<4;i++)s+=A[Math.random()*A.length|0];return s}
+function startTV(){
+  show('tvwait');
+  if(!window.Peer){$('#tvstatus').textContent='Internet check karein (PeerJS load nahi hua)';return}
+  if(tvPeer)tvPeer.destroy();
+  const c=code4();$('#code').textContent=c;
+  const url=location.origin+location.pathname+'?join='+c;
+  $('#qr').innerHTML='';try{new QRCode($('#qr'),{text:url,width:180,height:180})}catch(e){}
+  $('#joinurl').textContent=url;
+  tvPeer=new Peer(PREFIX+c);
+  tvPeer.on('open',()=>$('#tvstatus').textContent='Phone ka intezar...');
+  tvPeer.on('error',e=>{if(e.type==='unavailable-id')startTV();else $('#tvstatus').textContent='Error: '+e.type+' — page refresh karein'});
+  tvPeer.on('connection',conn=>{
+    conn.on('open',()=>{enterGame();beep(660,.15)});
+    conn.on('data',d=>feed(d));
+    conn.on('close',()=>{pose=null});
+  });
+}
+$('#bTV').onclick=()=>{unlockAudio();startTV()};
+
+/* ---------- Phone mode ---------- */
+const video=$('#cam');
+const pst=t=>$('#pstatus').textContent=t;
+let conn=null;
+function startPhone(code){show('phone');if(code)$('#pcode').value=code.toUpperCase().slice(0,4)}
+$('#bPhone').onclick=()=>startPhone();
+$('#flip').onclick=async()=>{facing=facing==='user'?'environment':'user';if(stream){try{await openCam(video)}catch(e){pst('Camera nahi khula')}}};
+$('#connect').onclick=async()=>{
+  const c=$('#pcode').value.trim().toUpperCase();
+  if(c.length!==4){pst('4 letter code likhein');return}
+  if(!window.Peer){pst('Internet check karein');return}
+  pst('Camera khol raha hun...');
+  try{await openCam(video)}catch(e){pst('Camera ki permission nahi mili');return}
+  wake();
+  pst('TV se connect ho raha hai...');
+  const peer=new Peer();
+  peer.on('error',e=>pst(e.type==='peer-unavailable'?'Ye code nahi mila — TV wala code dobara dekhein':'Error: '+e.type));
+  peer.on('open',()=>{
+    conn=peer.connect(PREFIX+c,{serialization:'json'});
+    conn.on('open',()=>{
+      pst('Connected! Ab phone TV ke neeche rakh dein');$('#joinrow').style.display='none';
+      let lastSend=0;
+      startPose(video,d=>{
+        $('#body').textContent=d?'Jism nazar aa raha hai ✓':'Jism nazar nahi aa raha';
+        const n=performance.now();if(conn.open&&n-lastSend>40){lastSend=n;conn.send(d||{p:null})}
+      },t=>{if(t!=='Ready')pst(t);else pst('Connected! Ab phone TV ke neeche rakh dein')}).catch(()=>pst('AI model load nahi hua — internet check karein'));
+    });
+    conn.on('close',()=>pst('TV se disconnect ho gaya'));
+  });
+};
+
+/* ---------- Solo mode ---------- */
+$('#bSolo').onclick=async()=>{
+  unlockAudio();
+  try{await openCam(video)}catch(e){alertMsg('Camera ki permission nahi mili');return}
+  wake();enterGame();setMsg('AI model load ho raha hai...');
+  startPose(video,feed,t=>setMsg(t==='Ready'?'':t)).catch(()=>setMsg('AI model load nahi hua — internet check karein'));
+};
+function alertMsg(t){show('home');$('.sub').textContent=t}
+
+const j=new URLSearchParams(location.search).get('join');
+if(j)startPhone(j);
+</script>
+</body></html>
