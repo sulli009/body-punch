@@ -115,6 +115,7 @@ h1 span{color:var(--acc)}
 <div id="loading"><i></i><span id="loadT">Load ho raha hai...</span></div>
 
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script type="module">
 import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
@@ -201,7 +202,7 @@ function detectSwing(now){
   let best=null;
   for(const w of[0,1]){
     if(cur.w[w][2]<.35)continue;
-    const dtp=(cur.t-pre.t)/1000;if(dtp<=0)continue;
+    const dtp=(cur.t-pre.t)/1000;if(dtp<.012)continue;
     const sp=Math.hypot((cur.w[w][0]-pre.w[w][0])*aspect,cur.w[w][1]-pre.w[w][1])/cur.tl/dtp;
     let old=hist.find(h=>cur.t-h.t<=300&&h.w[w][2]>.35);if(!old||old===cur)continue;
     const dx=(cur.w[w][0]-old.w[w][0])*aspect,dy=cur.w[w][1]-old.w[w][1],disp=Math.hypot(dx,dy)/cur.tl;
@@ -519,25 +520,61 @@ $('#again').onclick=()=>{unlockAudio();newMatch()};
 cv.addEventListener('pointerdown',()=>{unlockAudio();if(G.state==='wait'&&!pose){newMatch();return}swingDir=Math.random()<.5?-1:1;onSwing(performance.now())});
 addEventListener('keydown',e=>{if(e.code==='Space'){e.preventDefault();if(G.state==='wait')newMatch();else{swingDir=Math.random()<.5?-1:1;onSwing(performance.now())}}});
 
+/* ---------- connection: PeerJS (direct) + MQTT relay (fallback) ---------- */
+const BROKERS=['wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt','wss://test.mosquitto.org:8081'];
+const TOPIC=c=>'bodycricket-sulli009/'+c;
+function mqttOpen(onConnect,onFail){
+  if(!window.mqtt){onFail&&onFail();return}
+  let i=0;
+  const next=()=>{
+    if(i>=BROKERS.length){onFail&&onFail();return}
+    const url=BROKERS[i++];let ok=false,done=false,cl;
+    try{cl=mqtt.connect(url,{clientId:'bc'+Math.random().toString(36).slice(2,10),connectTimeout:6000,reconnectPeriod:2000,clean:true})}catch(e){next();return}
+    const fail=()=>{if(ok||done)return;done=true;try{cl.end(true)}catch(e){}next()};
+    const tmr=setTimeout(fail,7000);
+    cl.on('connect',()=>{if(done)return;if(!ok){ok=true;clearTimeout(tmr);onConnect(cl)}});
+    cl.on('error',fail);cl.on('close',()=>{if(!ok)fail()});
+  };
+  next();
+}
+
 /* ---------- TV mode ---------- */
-let tvPeer=null,tvMode=false;
+let tvPeer=null,tvMode=false,inGame=false,lastPeerData=0,tvMq=null;
 function code4(){const A='ABCDEFGHJKLMNPQRSTUVWXYZ';let s='';for(let i=0;i<4;i++)s+=A[Math.random()*A.length|0];return s}
+function tvEnter(){if(!inGame){inGame=true;enterGame();sfx.start()}}
 function startTV(){
   tvMode=true;show('tvwait');
-  if(!window.Peer){$('#tvstatus').textContent='Internet check karein (PeerJS load nahi hua)';return}
-  if(tvPeer)tvPeer.destroy();
+  if(tvPeer)try{tvPeer.destroy()}catch(e){}
+  if(tvMq)try{tvMq.end(true)}catch(e){}
   const c=code4();$('#code').textContent=c;
   const url=location.origin+location.pathname+'?join='+c;
   $('#qr').innerHTML='';try{new QRCode($('#qr'),{text:url,width:180,height:180})}catch(e){}
   $('#joinurl').textContent=url;
-  tvPeer=new Peer(PREFIX+c);
-  tvPeer.on('open',()=>$('#tvstatus').textContent='Phone ka intezar...');
-  tvPeer.on('error',e=>{if(e.type==='unavailable-id')startTV();else $('#tvstatus').textContent='Error: '+e.type+' — page refresh karein'});
-  tvPeer.on('connection',conn=>{
-    conn.on('open',()=>{enterGame();sfx.start()});
-    conn.on('data',d=>feed(d));
-    conn.on('close',()=>{pose=null});
-  });
+  const st={peer:'…',relay:'…'};
+  const paint=()=>$('#tvstatus').textContent=(st.peer==='ok'||st.relay==='ok')?'Phone ka intezar... (code phone par likhein)':(st.peer==='x'&&st.relay==='x'?'Internet se connect nahi ho saka — page refresh karein':'Connect ho raha hai...');
+  // direct
+  if(window.Peer){
+    tvPeer=new Peer(PREFIX+c);
+    tvPeer.on('open',()=>{st.peer='ok';paint()});
+    tvPeer.on('error',e=>{if(e.type==='unavailable-id'){startTV();return}st.peer='x';paint()});
+    tvPeer.on('connection',conn=>{
+      conn.on('open',tvEnter);
+      conn.on('data',d=>{lastPeerData=performance.now();tvEnter();feed(d)});
+      conn.on('close',()=>{pose=null});
+    });
+  }else st.peer='x';
+  // relay
+  mqttOpen(cl=>{
+    tvMq=cl;st.relay='ok';paint();
+    cl.subscribe(TOPIC(c)+'/p');
+    cl.on('message',(t,m)=>{
+      if(performance.now()-lastPeerData<600)return; // direct link already delivering
+      let d;try{d=JSON.parse(m.toString())}catch(e){return}
+      if(d.hello){cl.publish(TOPIC(c)+'/ack','1');tvEnter();return}
+      tvEnter();feed(d);
+    });
+  },()=>{st.relay='x';paint()});
+  paint();
 }
 $('#bTV').onclick=()=>{unlockAudio();startTV()};
 
@@ -546,27 +583,45 @@ const pst=t=>$('#pstatus').textContent=t;
 function startPhone(code){show('phone');if(code)$('#pcode').value=code.toUpperCase().slice(0,4)}
 $('#bPhone').onclick=()=>startPhone();
 $('#flip').onclick=async()=>{facing=facing==='user'?'environment':'user';if(stream){try{await openCam()}catch(e){pst('Camera nahi khula')}}};
+let phoneBusy=false;
 $('#connect').onclick=async()=>{
   const c=$('#pcode').value.trim().toUpperCase();
   if(c.length!==4){pst('4 letter code likhein');return}
-  if(!window.Peer){pst('Internet check karein');return}
+  if(phoneBusy)return;phoneBusy=true;
   pst('Camera khol raha hun...');
-  try{await openCam()}catch(e){pst('Camera ki permission nahi mili');return}
+  try{if(!stream)await openCam()}catch(e){pst('Camera ki permission nahi mili');phoneBusy=false;return}
   wake();pst('TV se connect ho raha hai...');
-  const peer=new Peer();
-  peer.on('error',e=>pst(e.type==='peer-unavailable'?'Ye code nahi mila — TV wala code dobara dekhein':'Error: '+e.type));
-  peer.on('open',()=>{
-    const conn=peer.connect(PREFIX+c,{serialization:'json'});
-    conn.on('open',()=>{
-      pst('Connected! Ab phone TV ke neeche rakh dein');$('#joinrow').style.display='none';
-      let lastSend=0;
-      startPose(d=>{
-        $('#body').textContent=d?'Jism nazar aa raha hai ✓':'Jism nazar nahi aa raha';
-        const n=performance.now();if(conn.open&&n-lastSend>30){lastSend=n;conn.send(d||{p:null})}
-      },t=>pst(t==='Ready'?'Connected! Ab phone TV ke neeche rakh dein':t)).catch(()=>pst('AI model load nahi hua — internet check karein'));
+  let conn=null,mq=null,linked=false,lastSend=0,triedPeer=false;
+  const linkedOK=how=>{if(linked)return;linked=true;$('#joinrow').style.display='none';pst('TV se jur gaya ✓ ('+how+') — ab phone TV ke neeche rakh dein');startSending()};
+  const send=d=>{
+    const n=performance.now();if(n-lastSend<33)return;lastSend=n;
+    const msg=d||{p:null};
+    if(conn&&conn.open){conn.send(msg);return}
+    if(mq&&mq.connected)mq.publish(TOPIC(c)+'/p',JSON.stringify(msg),{qos:0});
+  };
+  let sending=false;
+  function startSending(){
+    if(sending)return;sending=true;
+    startPose(d=>{$('#body').textContent=d?'Jism nazar aa raha hai ✓':'Jism nazar nahi aa raha';send(d)},
+      t=>{if(t!=='Ready')pst(t);else pst('TV se jur gaya ✓ — ab phone TV ke neeche rakh dein')})
+      .catch(()=>pst('AI model load nahi hua — internet check karein'));
+  }
+  // relay first (works on most networks), direct link upgrades it when possible
+  mqttOpen(cl=>{
+    mq=cl;cl.subscribe(TOPIC(c)+'/ack');
+    cl.on('message',(t)=>{if(t.endsWith('/ack'))linkedOK('internet')});
+    let tries=0;const hi=setInterval(()=>{if(linked||tries++>10){clearInterval(hi);if(!linked&&!(conn&&conn.open))pst('TV nahi mila — TV par code dobara dekhein, ya TV wala page refresh karein');phoneBusy=false;return}cl.publish(TOPIC(c)+'/p',JSON.stringify({hello:1}))},1000);
+  },()=>{if(!triedPeer||!(conn&&conn.open))pst('Internet relay nahi chala — direct try kar raha hun...')});
+  if(window.Peer){
+    triedPeer=true;
+    const peer=new Peer();
+    peer.on('error',e=>{if(e.type==='peer-unavailable'&&!linked)pst('Direct link nahi bana — internet se try kar raha hun...')});
+    peer.on('open',()=>{
+      conn=peer.connect(PREFIX+c,{serialization:'json'});
+      conn.on('open',()=>linkedOK('direct'));
+      conn.on('close',()=>{if(!mq)pst('TV se disconnect ho gaya')});
     });
-    conn.on('close',()=>pst('TV se disconnect ho gaya'));
-  });
+  }
 };
 
 /* ---------- solo: sirf mobile / laptop ---------- */
