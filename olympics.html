@@ -72,10 +72,32 @@ td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
     <div class="seg" id="gfx"><button data-v="hd">HD athletes</button><button data-v="low">Simple (har phone)</button></div>
     <div class="lbl">Body tracking</div>
     <div class="seg" id="trk"><button data-v="full">Behtar (sahi)</button><button data-v="lite">Tez (purane phone)</button></div>
-    <button id="bGo">Olympics shuru karein</button>
+    <button id="bGo">Olympics shuru karein (isi phone par)</button>
+    <button id="bTV" class="ghost">TV / Laptop screen + phone camera</button>
+    <button id="bJoin" class="ghost">Is phone ko camera banayein (code)</button>
   </div>
   <p class="sub">Phone khara karein, camera aap ki taraf, aur itna peeche hon ke <b>sar se paon tak</b> nazar aayen. Bina camera ke test: screen tap = daudna/phenkna.</p>
   <a href="boxing.html" style="color:var(--acc);font-weight:700">Boxing khelein →</a>
+</section>
+
+<section class="screen" id="lobby">
+  <h1 style="font-size:52px">PHONE <span>CONNECT</span></h1>
+  <p class="sub">Phone par ye page kholein, "Is phone ko camera banayein" dabayein aur ye code likhein — ya QR scan karein</p>
+  <div id="code" style="font:700 clamp(64px,12vw,120px)/1 Teko,sans-serif;letter-spacing:.15em;color:var(--acc)">----</div>
+  <div id="qr" style="background:#fff;padding:10px;border-radius:12px"></div>
+  <div id="joinurl" style="font-size:12px;color:var(--mute);word-break:break-all"></div>
+  <p class="sub" id="lobbyst" style="font-weight:700">Connect ho raha hai...</p>
+</section>
+<section class="screen" id="join">
+  <h1 style="font-size:52px">PHONE <span>CAMERA</span></h1>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center" id="joinrow">
+    <input id="pcode" maxlength="4" placeholder="CODE" autocomplete="off" style="font-size:30px;font-weight:800;letter-spacing:.3em;text-transform:uppercase;text-align:center;width:7ch">
+    <button id="connect">Connect</button>
+  </div>
+  <canvas id="jpip" width="240" height="320" style="border-radius:16px;background:#000;max-width:70vw"></canvas>
+  <div id="jstatus" style="font-weight:800">TV/laptop par dikhne wala 4 letter code likhein</div>
+  <div id="jmsg" style="font:700 30px/1.1 Teko,sans-serif;color:var(--acc);letter-spacing:.04em"></div>
+  <p class="sub">Phone ko TV/laptop ke neeche khara kar dein, camera aap ki taraf. Sar se paon tak nazar aana chahiye. Screen on rahegi.</p>
 </section>
 
 <canvas id="g"></canvas>
@@ -88,6 +110,9 @@ td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 <video id="cam" playsinline muted style="display:none"></video>
 <div id="loading"><i></i><span id="loadT">Load ho raha hai...</span></div>
 
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
 <script type="module">
 import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
@@ -587,6 +612,61 @@ $('#bGo').onclick=async()=>{
   try{await openCam();wake();$('#loading').style.display='flex';await startPose(feed,t=>$('#loadT').textContent=t)}catch(e){console.warn('camera/pose nahi chala — tap se khelein',e)}
   enterGame();startOlympics();
 };
+
+/* ---------- phone as camera (TV / laptop shows the game) ---------- */
+const PREFIX='olympics-sulli009-';
+const BROKERS=['wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt','wss://test.mosquitto.org:8081'];
+const TOPIC=c=>'olympics-sulli009/'+c;
+function mqttOpen(onConnect,onFail){
+  if(!window.mqtt){onFail&&onFail();return}
+  let i=0;
+  const next=()=>{
+    if(i>=BROKERS.length){onFail&&onFail();return}
+    const url=BROKERS[i++];let ok=false,done=false,cl;
+    try{cl=mqtt.connect(url,{clientId:'pk'+Math.random().toString(36).slice(2,10),connectTimeout:6000,reconnectPeriod:2000,clean:true})}catch(e){next();return}
+    const fail=()=>{if(ok||done)return;done=true;try{cl.end(true)}catch(e){}next()};
+    const tmr=setTimeout(fail,7000);
+    cl.on('connect',()=>{if(done)return;if(!ok){ok=true;clearTimeout(tmr);onConnect(cl)}});
+    cl.on('error',fail);cl.on('close',()=>{if(!ok)fail()});
+  };
+  next();
+}
+function code4(){const A='ABCDEFGHJKLMNPQRSTUVWXYZ';let s='';for(let i=0;i<4;i++)s+=A[Math.random()*A.length|0];return s}
+let remote=false,lastDirect=0,hostMq=null,room='';
+function remoteFeed(d,via){if(!d)return;const now=performance.now();if(via==='peer')lastDirect=now;else if(now-lastDirect<600)return;if(d.hello)return;remote=true;feed(d.p?d:null);PL.remoteAt=now}
+$('#bTV').onclick=()=>{
+  unlockAudio();const c=code4();room=TOPIC(c);show('lobby');$('#code').textContent=c;
+  const url=location.origin+location.pathname+'?join='+c;$('#qr').innerHTML='';try{new QRCode($('#qr'),{text:url,width:170,height:170})}catch(e){}$('#joinurl').textContent=url;
+  const st={peer:'…',relay:'…'},paint=()=>{$('#lobbyst').textContent=(st.peer==='ok'||st.relay==='ok')?'Phone ka intezar...':(st.peer==='x'&&st.relay==='x'?'Internet se connect nahi ho saka — refresh karein':'Connect ho raha hai...')};
+  let started=false;const go=()=>{if(started)return;started=true;$('#lobbyst').textContent='Phone jur gaya ✓';setTimeout(()=>{enterGame();startOlympics()},900)};
+  if(window.Peer){const hp=new Peer(PREFIX+c);hp.on('open',()=>{st.peer='ok';paint()});hp.on('error',e=>{if(e.type==='unavailable-id'){location.reload();return}st.peer='x';paint()});
+    hp.on('connection',conn=>{conn.on('data',d=>{if(d&&d.hello){conn.send({ack:1});go()}else remoteFeed(d,'peer')});conn.on('open',()=>{window.__conn=conn})})}else st.peer='x';
+  mqttOpen(cl=>{hostMq=cl;st.relay='ok';paint();cl.subscribe(room+'/up');cl.on('message',(t,m)=>{let d;try{d=JSON.parse(m.toString())}catch(e){return}if(d.hello){cl.publish(room+'/dn','1');go()}else remoteFeed(d,'mqtt')})},()=>{st.relay='x';paint()});
+  paint();
+  // tell the phone whose turn it is
+  setInterval(()=>{const m=$('#who').textContent+' — '+$('#msg').textContent;if(window.__conn&&window.__conn.open)window.__conn.send({m});else if(hostMq&&hostMq.connected)hostMq.publish(room+'/msg',m)},700);
+};
+function startJoin(code){show('join');if(code)$('#pcode').value=code.toUpperCase().slice(0,4)}
+$('#bJoin').onclick=()=>startJoin();
+let joinBusy=false;
+$('#connect').onclick=async()=>{
+  const c=$('#pcode').value.trim().toUpperCase(),jst=t=>$('#jstatus').textContent=t;
+  if(c.length!==4){jst('4 letter code likhein');return}if(joinBusy)return;joinBusy=true;
+  jst('Camera khol raha hun...');try{await openCam()}catch(e){jst('Camera ki permission nahi mili');joinBusy=false;return}
+  wake();room=TOPIC(c);let conn=null,mq=null,linked=false,ls=0;
+  const send=d=>{const n=performance.now();if(n-ls<33)return;ls=n;const msg=d||{p:null};if(conn&&conn.open){conn.send(msg);return}if(mq&&mq.connected)mq.publish(room+'/up',JSON.stringify(msg),{qos:0})};
+  const jp=$('#jpip'),jc=jp.getContext('2d');let lp=null,la=4/3;
+  const onLink=how=>{if(linked)return;linked=true;$('#joinrow').style.display='none';jst('TV/laptop se jur gaya ✓ ('+how+')');
+    startPose(d=>{lp=d&&d.p;if(d)la=d.a;send(d)},t=>{if(t!=='Ready')jst(t);else jst('Jur gaya ✓ — ab phone khara kar dein')}).catch(()=>jst('AI model load nahi hua — internet check karein'));
+    (function draw(){requestAnimationFrame(draw);jc.fillStyle='#000';jc.fillRect(0,0,240,320);if(video.readyState>=2){const vw=video.videoWidth,vh=video.videoHeight,s=Math.max(240/vw,320/vh),dw=vw*s,dh=vh*s;jc.save();jc.translate(240,0);jc.scale(-1,1);jc.globalAlpha=.8;jc.drawImage(video,(240-dw)/2,(320-dh)/2,dw,dh);jc.restore();jc.globalAlpha=1}
+      if(lp){const sc=Math.max(240/la,320),dw=la*sc,ox=(240-dw)/2,oy=(320-sc)/2,m=q=>[ox+(1-q[0])*dw,oy+q[1]*sc];jc.strokeStyle='#8ce99a';jc.lineWidth=4;jc.lineCap='round';for(const[a,b]of BONES){if(lp[a][2]<.3||lp[b][2]<.3)continue;const A=m(lp[a]),B=m(lp[b]);jc.beginPath();jc.moveTo(A[0],A[1]);jc.lineTo(B[0],B[1]);jc.stroke()}}})()};
+  mqttOpen(cl=>{mq=cl;cl.subscribe(room+'/dn');cl.subscribe(room+'/msg');cl.on('message',(t,m)=>{if(t.endsWith('/dn'))onLink('internet');else $('#jmsg').textContent=m.toString()});
+    let n=0;const hi=setInterval(()=>{if(linked||n++>12){clearInterval(hi);if(!linked){jst('TV/laptop nahi mila — code check karein');joinBusy=false}return}cl.publish(room+'/up',JSON.stringify({hello:1}))},1000)},()=>{});
+  if(window.Peer){const peer=new Peer();peer.on('error',()=>{});peer.on('open',()=>{conn=peer.connect(PREFIX+c,{serialization:'json'});conn.on('open',()=>conn.send({hello:1}));conn.on('data',d=>{if(d&&d.ack)onLink('direct');else if(d&&d.m)$('#jmsg').textContent=d.m})})}
+  jst('TV/laptop dhoond raha hun...');
+};
+{const jq=new URLSearchParams(location.search).get('join');if(jq)startJoin(jq)}
+
 if(new URLSearchParams(location.search).has('demo')){enterGame();npKey='1';paintNames();startOlympics();window.__ol={T,E:()=>E,feed,PL}}
 </script>
 </body></html>
